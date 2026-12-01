@@ -382,3 +382,68 @@ def train_diffusion(model, data_loader, criterion, optimizer, device='cpu', epoc
 
     print("Finished Training")
     return model
+
+
+# ---------------------------------------------------------------------------
+# Energy-based model (from Module 8 Practical 1 - Energy Based Methods)
+# ---------------------------------------------------------------------------
+
+def train_ebm(model, data_loader, criterion=None, optimizer=None, device='cpu', epochs=10,
+              lr=1e-4, val_loader=None, sample_dir=None):
+    """Energy-based model training loop (Module 8 Practical 1). Returns the trained model.
+
+    Each step (model.train_step):
+      1. Langevin dynamics turns buffer images (plus ~5% new noise) into "fake"
+         low-energy samples, using gradients with respect to the input images.
+      2. The weights are updated to LOWER the energy of real images and RAISE
+         the energy of the fake samples: cdiv = mean E(real) - mean E(fake),
+         plus alpha * (E(real)^2 + E(fake)^2) to keep the energies small.
+
+    Args:
+        model: an EBM from get_model("EBM").
+        data_loader: real images scaled to [-1, 1], e.g.
+            get_data_loader('data', batch_size=128, dataset="CIFAR10_EBM").
+        criterion: not used. The EBM computes its own contrastive divergence
+            loss, so pass None. Kept so train_ebm has the same signature as the
+            other trainers in helper_lib.
+        optimizer: optimizer for model.model (the energy CNN). If None, Adam
+            with learning rate `lr` is created.
+        val_loader: optional; if given, the average energy of real test images
+            vs. pure noise is printed after every epoch (model.test_step).
+        sample_dir: optional folder; if given, the latest Langevin samples from
+            the buffer are saved as a grid after every epoch.
+    """
+    model.to(device)
+    if optimizer is None:
+        optimizer = torch.optim.Adam(model.model.parameters(), lr=lr)
+
+    for epoch in range(epochs):
+        totals = {}
+        loader_with_progress = tqdm(data_loader, ncols=120, desc=f"Epoch {epoch+1}/{epochs}")
+        for batch_number, (real_imgs, _) in enumerate(loader_with_progress):
+            real_imgs = real_imgs.to(device)
+            metrics = model.train_step(real_imgs, optimizer)
+            for k, v in metrics.items():
+                totals[k] = totals.get(k, 0.0) + v
+            if batch_number % 20 == 0:
+                loader_with_progress.set_postfix({k: f"{v:.3f}" for k, v in metrics.items() if k != "reg"})
+
+        n = batch_number + 1
+        summary = ", ".join(f"{k}={v / n:.4f}" for k, v in totals.items())
+        print(f"Epoch {epoch+1}: {summary}")
+
+        if val_loader is not None:
+            val = {"cdiv": 0.0, "real": 0.0, "fake": 0.0}
+            for val_number, (real_imgs, _) in enumerate(val_loader):
+                for k, v in model.test_step(real_imgs.to(device)).items():
+                    val[k] += v
+            print("  Test: " + ", ".join(f"{k}={v / (val_number + 1):.4f}" for k, v in val.items()))
+
+        if sample_dir is not None:
+            os.makedirs(sample_dir, exist_ok=True)
+            latest = torch.cat(model.buffer.examples[:64], dim=0).cpu()
+            save_image(make_grid(latest, nrow=8, normalize=True, value_range=(-1, 1)),
+                       os.path.join(sample_dir, f"ebm_epoch_{epoch+1:03d}.png"))
+
+    print("Finished Training")
+    return model

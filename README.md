@@ -6,6 +6,7 @@ FastAPI project for Applied Generative AI (Columbia SPS).
 - **Assignment 1:** word embeddings with spaCy `en_core_web_lg` (`/embedding`, `/similarity`)
 - **Assignment 2:** CIFAR-10 image classifier using the CNN64 model from `helper_lib` (`/classify`)
 - **Assignment 3:** GAN that generates hand-written MNIST digits, using the MNIST_GAN model from `helper_lib` (`/generate_digits`)
+- **Assignment 4:** diffusion model and energy-based model trained on CIFAR-10 (`/generate_diffusion`, `/generate_ebm`)
 
 ## Project structure
 
@@ -18,14 +19,20 @@ sps_genai/
 │   ├── embedding_model.py   # Word embeddings (from Module 2 Practical 3)
 │   ├── classifier.py        # CIFAR-10 classifier (Assignment 2)
 │   ├── digit_generator.py   # MNIST digit generator (Assignment 3)
+│   ├── diffusion_generator.py # CIFAR-10 diffusion generator (Assignment 4)
+│   ├── ebm_generator.py     # CIFAR-10 energy-based generator (Assignment 4)
 │   └── models/
 │       ├── cnn64_cifar10.pth  # Trained CNN64 weights
-│       └── gan_mnist.pth      # Trained MNIST GAN weights
+│       ├── gan_mnist.pth      # Trained MNIST GAN weights
+│       ├── diffusion_cifar10.pth # Trained CIFAR-10 diffusion weights
+│       └── ebm_cifar10.pth    # Trained CIFAR-10 energy model weights
 ├── helper_lib/              # Reusable neural network code (Modules 4, 5, 6 and 8: CNNs, VAE, GAN, diffusion)
 ├── gan_example.py           # Trains the WGAN on CelebA faces (Module 6 activity)
 ├── diffusion_example.py     # Trains the diffusion model on Oxford Flowers 102 (Module 8 activity)
 ├── train_cifar10_cnn64.py   # Trains CNN64 on CIFAR-10 (Assignment 2)
 ├── train_mnist_gan.py       # Trains the MNIST GAN (Assignment 3)
+├── train_cifar10_diffusion.py # Trains the diffusion model on CIFAR-10 (Assignment 4)
+├── train_cifar10_ebm.py     # Trains the energy-based model on CIFAR-10 (Assignment 4)
 ├── Dockerfile
 ├── pyproject.toml
 └── uv.lock
@@ -146,6 +153,36 @@ curl "http://127.0.0.1:8000/generate_digits?num_images=16&seed=7" --output digit
 
 You can also open http://127.0.0.1:8000/generate_digits?num_images=16 directly in a browser, or use **Try it out** in `/docs`.
 
+### `GET /generate_diffusion`
+
+Generates new 32x32 CIFAR-10-style images with the diffusion model (Assignment 4): starts from pure Gaussian noise and runs the reverse diffusion. Returns a PNG grid.
+
+| Query parameter | Default | Meaning |
+|---|---|---|
+| `num_images` | 16 | How many images to generate (1 to 64) |
+| `diffusion_steps` | 50 | Reverse diffusion steps, 1 to 500 (more: slower but cleaner) |
+| `seed` | none | Optional random seed; the same seed always gives the same images |
+
+```bash
+curl "http://127.0.0.1:8000/generate_diffusion?num_images=16&seed=7" --output diffusion.png
+```
+
+### `GET /generate_ebm`
+
+Generates new 32x32 CIFAR-10-style images with the energy-based model (Assignment 4): starts from uniform random noise and runs Langevin dynamics (gradient descent on the energy with respect to the image pixels). Returns a PNG grid.
+
+| Query parameter | Default | Meaning |
+|---|---|---|
+| `num_images` | 16 | How many images to generate (1 to 64) |
+| `steps` | 1000 | Langevin steps, 1 to 3000 (more: slower but lower energy) |
+| `seed` | none | Optional random seed; the same seed always gives the same images |
+
+```bash
+curl "http://127.0.0.1:8000/generate_ebm?num_images=16&seed=7" --output ebm.png
+```
+
+Both endpoints can also be opened directly in a browser or tried in `/docs`.
+
 ## Assignment 2: CNN64 model and training
 
 `helper_lib/model.py` defines `CNN64`, which matches the required architecture:
@@ -209,3 +246,36 @@ uv run python diffusion_example.py
 ```
 
 Sample grids are saved to `checkpoints/diffusion_samples/` after every epoch.
+
+## Assignment 4: diffusion and energy-based models on CIFAR-10
+
+**Diffusion model.** `get_model("CIFAR10_Diffusion")` is the Module 8 diffusion model (UNet with residual,
+down and up blocks and a sinusoidal noise embedding, offset cosine schedule, EMA copy for generation) sized for
+32x32 CIFAR-10 images: the three down blocks take 32x32 to a 4x4 bottleneck. The UNet is trained to predict the
+noise added to each image (mean absolute error, AdamW).
+
+```bash
+uv run python train_cifar10_diffusion.py
+```
+
+**Energy-based model.** From Module 8 Practical 1 (Energy Based Methods), changed from 1-channel MNIST to
+3-channel CIFAR-10 (pixels scaled to [-1, 1], `dataset="CIFAR10_EBM"`):
+
+- `EnergyModel`: four stride-2 convolutions (3 -> 16 -> 32 -> 64 -> 64 channels, 32x32 -> 2x2) with swish, then
+  two fully connected layers that output one energy value per image.
+- `langevin_sample`: Langevin dynamics. The weights are fixed and the gradient is taken with respect to the
+  input images (`torch.autograd.grad`), clipped to [-0.03, 0.03], plus Gaussian noise at each step.
+- `Buffer`: replay buffer of up to 8,192 past samples; each batch starts from 95% buffer images and 5% new noise.
+- `EBM.train_step`: contrastive divergence loss `mean E(real) - mean E(fake)` plus `alpha * (E(real)^2 + E(fake)^2)`,
+  with gradient norm clipping at 0.1.
+- `helper_lib/trainer.py`: `train_ebm`; `helper_lib/generator.py`: `generate_samples` also supports the EBM.
+
+The notebook did not include its hyperparameters or training loop, so these follow the book the notebook is
+based on (Foster, *Generative Deep Learning*, Ch. 7): 60 Langevin steps of size 10, noise 0.005, alpha 0.1,
+Adam with learning rate 0.0001, batch size 128.
+
+```bash
+uv run python train_cifar10_ebm.py
+```
+
+The trained weights of both models are included in `app/models/`.

@@ -57,7 +57,9 @@ def get_data_loader(data_dir, batch_size=32, train=True, dataset="CIFAR10", imag
                  "Flowers102" (3x64x64 flower images with pixels in [0, 1], used by
                  the diffusion model; downloaded with torchvision, about 330 MB.
                  train=True gives the "train" and "test" splits together, 7,169
-                 images; train=False gives the "val" split, 1,020 images).
+                 images; train=False gives the "val" split, 1,020 images), or
+                 "CIFAR10_EBM" (CIFAR-10 3x32x32 with pixels scaled to [-1, 1],
+                 used by the Assignment 4 energy-based model).
         image_size: optional size to resize CIFAR-10 images to, e.g. 64 for the
                     Assignment 2 CNN (CNN64). None keeps the original 32x32.
         subset_size: optional number of images to keep (the first N), for quick
@@ -73,6 +75,14 @@ def get_data_loader(data_dir, batch_size=32, train=True, dataset="CIFAR10", imag
         data = datasets.CIFAR10(
             root=data_dir, train=train, download=True, transform=transform
         )
+    elif dataset == "CIFAR10_EBM":
+        # Assignment 4 energy-based model: Langevin sampling keeps pixels in
+        # [-1, 1], so the real images are scaled the same way (Module 8 Practical 1)
+        transform = transforms.Compose([
+            transforms.ToTensor(),
+            transforms.Normalize([0.5] * 3, [0.5] * 3),
+        ])
+        data = datasets.CIFAR10(root=data_dir, train=train, download=True, transform=transform)
     elif dataset == "FashionMNIST":
         # Module 5 Practical VAE: pad the 28x28 images with zeros to 32x32
         transform = transforms.Compose([transforms.Pad(2), transforms.ToTensor()])
@@ -118,7 +128,7 @@ def get_data_loader(data_dir, batch_size=32, train=True, dataset="CIFAR10", imag
             data = datasets.Flowers102(root=data_dir, split="val", download=True, transform=transform)
     else:
         raise ValueError(
-            f"Unknown dataset '{dataset}'. Choose CIFAR10, FashionMNIST, MNIST, CelebA, CelebAFolder or Flowers102"
+            f"Unknown dataset '{dataset}'. Choose CIFAR10, CIFAR10_EBM, FashionMNIST, MNIST, CelebA, CelebAFolder or Flowers102"
         )
 
     if subset_size is not None:

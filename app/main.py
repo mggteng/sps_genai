@@ -5,6 +5,8 @@ from app.bigram_model import BigramModel
 from app.embedding_model import EmbeddingModel
 from app.classifier import CIFAR10Classifier, WEIGHTS_PATH
 from app.digit_generator import DigitGenerator, WEIGHTS_PATH as GAN_WEIGHTS_PATH
+from app.diffusion_generator import DiffusionGenerator, WEIGHTS_PATH as DIFFUSION_WEIGHTS_PATH
+from app.ebm_generator import EBMGenerator, WEIGHTS_PATH as EBM_WEIGHTS_PATH
 
 app = FastAPI()
 
@@ -29,6 +31,14 @@ classifier = CIFAR10Classifier() if WEIGHTS_PATH.exists() else None
 # MNIST digit GAN (Assignment 3): the MNIST_GAN model from helper_lib, trained by
 # train_mnist_gan.py. Loaded only if the trained weights exist.
 digit_generator = DigitGenerator() if GAN_WEIGHTS_PATH.exists() else None
+
+# CIFAR-10 diffusion model (Assignment 4): the CIFAR10_Diffusion model from helper_lib,
+# trained by train_cifar10_diffusion.py. Loaded only if the trained weights exist.
+diffusion_generator = DiffusionGenerator() if DIFFUSION_WEIGHTS_PATH.exists() else None
+
+# CIFAR-10 energy-based model (Assignment 4): the EBM model from helper_lib,
+# trained by train_cifar10_ebm.py. Loaded only if the trained weights exist.
+ebm_generator = EBMGenerator() if EBM_WEIGHTS_PATH.exists() else None
 
 class TextGenerationRequest(BaseModel):
     start_word: str
@@ -88,4 +98,36 @@ def generate_digits(
             detail="GAN weights not found. Run train_mnist_gan.py first.",
         )
     png_bytes = digit_generator.generate(num_images=num_images, seed=seed)
+    return Response(content=png_bytes, media_type="image/png")
+
+@app.get("/generate_diffusion", response_class=Response,
+         responses={200: {"content": {"image/png": {}}}})
+def generate_diffusion(
+    num_images: int = Query(16, ge=1, le=64, description="How many images to generate (1-64)"),
+    diffusion_steps: int = Query(50, ge=1, le=500, description="Reverse diffusion steps (more: slower but cleaner)"),
+    seed: Union[int, None] = Query(None, description="Optional random seed, for repeatable output"),
+):
+    """Generate new CIFAR-10-style images with the diffusion model and return them as a PNG grid."""
+    if diffusion_generator is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Diffusion weights not found. Run train_cifar10_diffusion.py first.",
+        )
+    png_bytes = diffusion_generator.generate(num_images=num_images, diffusion_steps=diffusion_steps, seed=seed)
+    return Response(content=png_bytes, media_type="image/png")
+
+@app.get("/generate_ebm", response_class=Response,
+         responses={200: {"content": {"image/png": {}}}})
+def generate_ebm(
+    num_images: int = Query(16, ge=1, le=64, description="How many images to generate (1-64)"),
+    steps: int = Query(1000, ge=1, le=3000, description="Langevin dynamics steps (more: slower but lower energy)"),
+    seed: Union[int, None] = Query(None, description="Optional random seed, for repeatable output"),
+):
+    """Generate new CIFAR-10-style images with the energy-based model (Langevin dynamics) and return a PNG grid."""
+    if ebm_generator is None:
+        raise HTTPException(
+            status_code=503,
+            detail="EBM weights not found. Run train_cifar10_ebm.py first.",
+        )
+    png_bytes = ebm_generator.generate(num_images=num_images, steps=steps, seed=seed)
     return Response(content=png_bytes, media_type="image/png")

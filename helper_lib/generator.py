@@ -4,8 +4,9 @@ import matplotlib.pyplot as plt
 import torch
 
 
-def generate_samples(model, device, num_samples=10, diffusion_steps=100, latent_dim=2):
-    """Generate new images with a trained VAE, GAN or diffusion model and plot them on a grid.
+def generate_samples(model, device, num_samples=10, diffusion_steps=100, latent_dim=2,
+                     langevin_steps=1000):
+    """Generate new images with a trained VAE, GAN, diffusion or energy-based model and plot them on a grid.
 
     - VAE (Module 5 Practical VAE): samples `num_samples` points from a standard
       normal distribution in the 2-D latent space and runs the decoder.
@@ -16,15 +17,24 @@ def generate_samples(model, device, num_samples=10, diffusion_steps=100, latent_
     - Diffusion (Module 8 Practical 2): samples `num_samples` images of pure
       noise from a standard normal distribution and runs the reverse diffusion
       for `diffusion_steps` steps (more steps: slower but cleaner images).
+    - EBM (Module 8 Practical 1): starts from uniform noise in [-1, 1] and runs
+      `langevin_steps` steps of Langevin dynamics down the energy surface.
     """
     model.to(device)
     model.eval()
     is_gan = hasattr(model, "generator")
     is_diffusion = hasattr(model, "reverse_diffusion")
-    is_color = is_gan or is_diffusion
+    is_ebm = hasattr(model, "buffer")
+    is_color = is_gan or is_diffusion or is_ebm
 
+    if is_ebm:
+        # Langevin dynamics needs gradients with respect to the images,
+        # so it cannot run inside torch.no_grad()
+        samples = model.generate(num_images=num_samples, steps=langevin_steps).cpu()
     with torch.no_grad():
-        if is_diffusion:
+        if is_ebm:
+            pass
+        elif is_diffusion:
             # Standard normal noise -> reverse diffusion -> pixels in [0, 1]
             initial_noise = torch.randn(
                 num_samples, model.network.num_channels,

@@ -1,6 +1,8 @@
 import copy
 import math
+import random
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -664,11 +666,201 @@ class DiffusionModel(nn.Module):
         return self.generate(num_images, diffusion_steps)
 
 
+# ---------------------------------------------------------------------------
+# Energy-based model (from Module 8 Practical 1 - Energy Based Methods)
+# ---------------------------------------------------------------------------
+
+def swish(x):
+    return x * torch.sigmoid(x)
+
+
+class EnergyModel(nn.Module):
+    """CNN that maps an image to one number, its energy E(x, w) (Module 8 Practical 1).
+
+    Four stride-2 convolutions take 32x32 down to 2x2 (16 -> 32 -> 64 -> 64 channels),
+    then two fully connected layers give one scalar per image. Swish activations.
+    The notebook used 1 input channel for MNIST; CIFAR-10 has 3 (in_channels=3).
+    """
+
+    def __init__(self, in_channels=3):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, 16, kernel_size=5, stride=2, padding=2)  # 32 -> 16
+        self.conv2 = nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1)           # 16 -> 8
+        self.conv3 = nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1)           # 8 -> 4
+        self.conv4 = nn.Conv2d(64, 64, kernel_size=3, stride=2, padding=1)           # 4 -> 2
+
+        self.flatten = nn.Flatten()
+        self.fc1 = nn.Linear(64 * 2 * 2, 64)
+        self.fc2 = nn.Linear(64, 1)
+
+    def forward(self, x):
+        x = swish(self.conv1(x))
+        x = swish(self.conv2(x))
+        x = swish(self.conv3(x))
+        x = swish(self.conv4(x))
+        x = self.flatten(x)
+        x = swish(self.fc1(x))
+        return self.fc2(x)
+
+
+def langevin_sample(nn_energy_model, inp_imgs, steps, step_size, noise_std, grad_clip=0.03):
+    """Langevin dynamics (the notebook's generate_samples): move images toward low energy.
+
+    The weights w stay fixed; the gradient is taken with respect to the INPUT
+    images, and each step does  x <- x - step_size * clip(dE/dx)  after adding
+    a little Gaussian noise. Pixels stay in [-1, 1].
+    """
+    nn_energy_model.eval()
+    for _ in range(steps):
+        # Add noise without tracking it in the computational graph
+        with torch.no_grad():
+            noise = torch.randn_like(inp_imgs) * noise_std
+            inp_imgs = (inp_imgs + noise).clamp(-1.0, 1.0)
+
+        inp_imgs.requires_grad_(True)
+
+        # Energy for each image, then dE/dx for each image (not dE/dw)
+        energy = nn_energy_model(inp_imgs)
+        grads, = torch.autograd.grad(energy, inp_imgs, grad_outputs=torch.ones_like(energy))
+
+        # Clip the gradient for stability, then step downhill in energy
+        with torch.no_grad():
+            grads = grads.clamp(-grad_clip, grad_clip)
+            inp_imgs = (inp_imgs - step_size * grads).clamp(-1.0, 1.0)
+
+    return inp_imgs.detach()
+
+
+class Buffer:
+    """Replay buffer of earlier Langevin samples (Module 8 Practical 1).
+
+    Starting every sample from noise is slow, so each batch starts ~95% from
+    old samples in the buffer and ~5% from new uniform noise in [-1, 1].
+    Changes from the notebook: the image shape and batch size are arguments
+    (3x32x32 for CIFAR-10 instead of 1x32x32), and the buffer follows the
+    model to whichever device it is on.
+    """
+
+    def __init__(self, model, img_shape=(3, 32, 32), batch_size=128, max_size=8192):
+        self.model = model
+        self.img_shape = tuple(img_shape)
+        self.batch_size = batch_size
+        self.max_size = max_size
+        # start with random images in the buffer
+        self.examples = [torch.rand((1, *self.img_shape)) * 2 - 1 for _ in range(batch_size)]
+
+    def sample_new_exmps(self, steps, step_size, noise):
+        device = next(self.model.parameters()).device
+        n_new = np.random.binomial(self.batch_size, 0.05)
+
+        # Generate new random images for around 5% of the inputs
+        new_rand_imgs = torch.rand((n_new, *self.img_shape), device=device) * 2 - 1
+
+        # Sample old images from the buffer for the rest
+        old_imgs = torch.cat(random.choices(self.examples, k=self.batch_size - n_new), dim=0).to(device)
+
+        inp_imgs = torch.cat([new_rand_imgs, old_imgs], dim=0)
+
+        # Run Langevin dynamics
+        new_imgs = langevin_sample(self.model, inp_imgs, steps, step_size, noise)
+
+        # Update buffer (newest first, keep at most max_size)
+        self.examples = list(torch.split(new_imgs.cpu(), 1, dim=0)) + self.examples
+        self.examples = self.examples[:self.max_size]
+
+        return new_imgs
+
+
+class EBM(nn.Module):
+    """Energy-based model trainer (Module 8 Practical 1).
+
+    Wraps the EnergyModel (`model`) and the replay Buffer. train_step lowers the
+    energy of real images and raises the energy of Langevin samples
+    (contrastive divergence), plus a small penalty that keeps the energies near 0.
+
+    Changes from the notebook: the device is taken from the images, test_step
+    uses the image shape instead of 1x32x32, and generate() makes new images
+    from pure noise for the API. Only the EnergyModel weights are saved by
+    save_model (the buffer is not part of the state_dict).
+    """
+
+    def __init__(self, model, alpha=0.1, steps=60, step_size=10, noise=0.005,
+                 img_shape=(3, 32, 32), batch_size=128):
+        super().__init__()
+        self.model = model
+        self.img_shape = tuple(img_shape)
+        self.buffer = Buffer(self.model, img_shape=img_shape, batch_size=batch_size)
+
+        # hyperparameters
+        self.alpha = alpha
+        self.steps = steps
+        self.step_size = step_size
+        self.noise = noise
+
+    def forward(self, x):
+        return self.model(x)  # energy of each image
+
+    def train_step(self, real_imgs, optimizer):
+        # A little noise on the real images too (as in the notebook)
+        real_imgs = real_imgs + torch.randn_like(real_imgs) * self.noise
+        real_imgs = torch.clamp(real_imgs, -1.0, 1.0)
+
+        fake_imgs = self.buffer.sample_new_exmps(
+            steps=self.steps, step_size=self.step_size, noise=self.noise)
+
+        # Fixed inputs: now the gradient is with respect to the weights only
+        inp_imgs = torch.cat([real_imgs, fake_imgs], dim=0).detach()
+
+        self.model.train()
+        out_scores = self.model(inp_imgs)
+        real_out, fake_out = torch.split(out_scores, [real_imgs.size(0), fake_imgs.size(0)], dim=0)
+
+        cdiv_loss = real_out.mean() - fake_out.mean()
+        reg_loss = self.alpha * (real_out.pow(2).mean() + fake_out.pow(2).mean())
+        loss = cdiv_loss + reg_loss
+
+        optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=0.1)
+        optimizer.step()
+
+        return {"loss": loss.item(), "reg": reg_loss.item(), "cdiv": cdiv_loss.item(),
+                "real": real_out.mean().item(), "fake": fake_out.mean().item()}
+
+    def test_step(self, real_imgs):
+        # Compare real images with pure uniform noise
+        fake_imgs = torch.rand_like(real_imgs) * 2 - 1
+        with torch.no_grad():
+            out_scores = self.model(torch.cat([real_imgs, fake_imgs], dim=0))
+            real_out, fake_out = torch.split(out_scores, real_imgs.size(0), dim=0)
+        return {"cdiv": (real_out.mean() - fake_out.mean()).item(),
+                "real": real_out.mean().item(), "fake": fake_out.mean().item()}
+
+    def generate(self, num_images=16, steps=1000, step_size=None, noise=None, initial_noise=None):
+        """New images from scratch: uniform noise in [-1, 1] -> Langevin dynamics.
+
+        From pure noise it takes many more steps than during training (where the
+        buffer gives a head start). Returns pixels in [0, 1].
+        """
+        device = next(self.model.parameters()).device
+        if initial_noise is None:
+            initial_noise = torch.rand((num_images, *self.img_shape), device=device) * 2 - 1
+        imgs = langevin_sample(self.model, initial_noise.to(device), steps,
+                               self.step_size if step_size is None else step_size,
+                               self.noise if noise is None else noise)
+        return torch.clamp((imgs + 1) / 2, 0, 1)  # scale from [-1, 1] to [0, 1]
+
+
 def get_model(model_name):
-    """Return a new model: one of "FCNN", "CNN", "EnhancedCNN", "CNN64", "VAE", "GAN", "MNIST_GAN", or "Diffusion".
+    """Return a new model: one of "FCNN", "CNN", "EnhancedCNN", "CNN64", "VAE", "GAN", "MNIST_GAN",
+    "Diffusion", "CIFAR10_Diffusion" or "EBM".
 
     "Diffusion" is a UNet for 64x64 RGB images wrapped in a DiffusionModel with
     the offset cosine diffusion schedule (Module 8 Practical 2).
+    "CIFAR10_Diffusion" (Assignment 4) is the same model for 32x32 CIFAR-10
+    images: the three down blocks take 32x32 to a 4x4 bottleneck.
+    "EBM" (Assignment 4) is the Module 8 Practical 1 energy CNN for 3x32x32
+    CIFAR-10 images, wrapped in an EBM with a Langevin replay buffer.
     """
     if model_name == "FCNN":
         model = MLP()
@@ -687,8 +879,13 @@ def get_model(model_name):
     elif model_name == "Diffusion":
         unet = UNet(image_size=64, num_channels=3)
         model = DiffusionModel(unet, offset_cosine_diffusion_schedule)
+    elif model_name == "CIFAR10_Diffusion":
+        unet = UNet(image_size=32, num_channels=3)
+        model = DiffusionModel(unet, offset_cosine_diffusion_schedule)
+    elif model_name == "EBM":
+        model = EBM(EnergyModel(in_channels=3))
     else:
         raise ValueError(
-            f"Unknown model_name '{model_name}'. Choose one of: FCNN, CNN, EnhancedCNN, CNN64, VAE, GAN, MNIST_GAN, Diffusion"
+            f"Unknown model_name '{model_name}'. Choose one of: FCNN, CNN, EnhancedCNN, CNN64, VAE, GAN, MNIST_GAN, Diffusion, CIFAR10_Diffusion, EBM"
         )
     return model
